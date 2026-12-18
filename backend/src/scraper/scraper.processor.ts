@@ -108,6 +108,15 @@ export class ScraperProcessor {
         userAgent:
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
       });
+      // Bloqueia imagens, fontes e mídia: o scraper só precisa do HTML,
+      // e isso alivia muito a CPU/memória da instância gratuita.
+      await context.route('**/*', (route) => {
+        const type = route.request().resourceType();
+        if (type === 'image' || type === 'font' || type === 'media') {
+          return route.abort();
+        }
+        return route.continue();
+      });
       const page = await context.newPage();
       page.setDefaultNavigationTimeout(60000);
       page.setDefaultTimeout(60000);
