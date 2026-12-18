@@ -5,7 +5,7 @@ import * as bcrypt from 'bcrypt'
 const prisma = new PrismaClient()
 
 async function main() {
-  const password = 'adminpassword'
+  const password = process.env.ADMIN_PASSWORD || 'troque-esta-senha'
   const salt = await bcrypt.genSalt()
   const password_hash = await bcrypt.hash(password, salt)
 
