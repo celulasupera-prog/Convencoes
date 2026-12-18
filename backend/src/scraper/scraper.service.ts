@@ -6,7 +6,11 @@ import {
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
-import { MediadorSearchError, ScraperProcessor } from './scraper.processor';
+import {
+  MediadorSearchError,
+  ScrapeTimeoutError,
+  ScraperProcessor,
+} from './scraper.processor';
 
 class RunCancelledError extends Error {
   constructor(message = 'Consulta interrompida manualmente') {
@@ -19,6 +23,9 @@ class RunCancelledError extends Error {
 export class ScraperService {
   private readonly logger = new Logger(ScraperService.name);
   private readonly staleRunThresholdMs = 15 * 60 * 1000;
+  // Controladores das execuções em andamento, para o botão "parar" fechar
+  // o navegador na hora em vez de esperar o CNPJ atual terminar.
+  private readonly activeRuns = new Map<string, AbortController>();
 
   constructor(
     private prisma: PrismaService,
@@ -139,6 +146,8 @@ export class ScraperService {
       };
     }
 
+    this.activeRuns.get(id)?.abort();
+
     const cancellationLine = `cancelled:manual:${userId}:${new Date().toISOString()}`;
     const updatedLogs = [run.logs, cancellationLine, 'failed:Consulta interrompida manualmente']
       .filter(Boolean)
@@ -224,6 +233,8 @@ export class ScraperService {
     });
 
     const logLines = [`organization:${organizationId}`];
+    const abortController = new AbortController();
+    this.activeRuns.set(runId, abortController);
     let newItems = 0;
     let updatedItems = 0;
     let totalItems = 0;
@@ -235,7 +246,32 @@ export class ScraperService {
         logLines.push(`processing-item:${tracked.id}:${tracked.cnpj}`);
         await this.persistRunLog(runId, logLines);
 
-        const scrapeResult = await this.scraperProcessor.scrapeTrackedCnpj(tracked);
+        let scrapeResult;
+        try {
+          scrapeResult = await this.scraperProcessor.scrapeTrackedCnpj(
+            tracked,
+            abortController.signal,
+          );
+        } catch (scrapeError: any) {
+          if (abortController.signal.aborted) {
+            throw new RunCancelledError();
+          }
+          // Um CNPJ problemático (timeout ou erro do Mediador) não pode
+          // derrubar a varredura inteira: registra e segue para o próximo.
+          const reason =
+            scrapeError instanceof ScrapeTimeoutError
+              ? 'timeout'
+              : scrapeError instanceof MediadorSearchError
+                ? 'mediador-error'
+                : 'error';
+          this.logger.warn(
+            `Pulando CNPJ ${tracked.cnpj} (${reason}): ${scrapeError.message}`,
+          );
+          logLines.push(`skipped:${tracked.cnpj}:${reason}`);
+          logLines.push(`processed-item:${tracked.id}:items=0`);
+          await this.persistRunLog(runId, logLines);
+          continue;
+        }
         await this.ensureRunActive(runId);
         const items = scrapeResult.items;
         totalItems += items.length;
@@ -416,6 +452,8 @@ export class ScraperService {
       });
 
       this.logger.error(`Run ${runId} failed: ${error.message}`);
+    } finally {
+      this.activeRuns.delete(runId);
     }
   }
 

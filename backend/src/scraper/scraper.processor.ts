@@ -48,6 +48,13 @@ type SearchSubmissionResult = {
   attemptCount?: number;
 };
 
+export class ScrapeTimeoutError extends Error {
+  constructor(cnpj: string, timeoutMs: number) {
+    super(`Tempo limite de ${Math.round(timeoutMs / 1000)}s excedido ao processar o CNPJ ${cnpj}`);
+    this.name = 'ScrapeTimeoutError';
+  }
+}
+
 export class MediadorSearchError extends Error {
   constructor(
     message: string,
@@ -62,6 +69,8 @@ export class MediadorSearchError extends Error {
 export class ScraperProcessor {
   private readonly logger = new Logger(ScraperProcessor.name);
   private readonly maxAjaxAttempts = 3;
+  // Tempo máximo por CNPJ: se estourar, o navegador é fechado e a fila segue.
+  private readonly scrapeTimeoutMs = 180000;
   private readonly mediatorUrls = [
     'https://www3.mte.gov.br/sistemas/mediador/consultarinstcoletivo',
     'http://www3.mte.gov.br/sistemas/mediador/ConsultarInstColetivo',
@@ -69,11 +78,27 @@ export class ScraperProcessor {
 
   async scrapeTrackedCnpj(
     tracked: TrackedCnpj,
+    signal?: AbortSignal,
   ): Promise<ScrapeTrackedCnpjResult> {
     let browser: Browser | null = null;
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    let timedOut = false;
+
+    const abortHandler = () => {
+      void browser?.close().catch(() => undefined);
+    };
+    signal?.addEventListener('abort', abortHandler, { once: true });
 
     try {
       this.logger.log(`Processing CNPJ ${tracked.cnpj}`);
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        this.logger.warn(
+          `Timeout de ${this.scrapeTimeoutMs}ms no CNPJ ${tracked.cnpj}; fechando o navegador`,
+        );
+        void browser?.close().catch(() => undefined);
+      }, this.scrapeTimeoutMs);
+
       browser = await chromium.launch({
         headless: true,
         args: ['--disable-dev-shm-usage', '--no-sandbox'],
@@ -84,8 +109,8 @@ export class ScraperProcessor {
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
       });
       const page = await context.newPage();
-      page.setDefaultNavigationTimeout(120000);
-      page.setDefaultTimeout(120000);
+      page.setDefaultNavigationTimeout(60000);
+      page.setDefaultTimeout(60000);
 
       const usedUrl = await this.openMediatorSearchPage(page);
       this.logger.log(`Mediator loaded from ${usedUrl}`);
@@ -140,11 +165,21 @@ export class ScraperProcessor {
         diagnostics,
       };
     } catch (error: any) {
+      if (timedOut) {
+        throw new ScrapeTimeoutError(tracked.cnpj, this.scrapeTimeoutMs);
+      }
+      if (signal?.aborted) {
+        throw new Error('Consulta interrompida manualmente');
+      }
       this.logger.error(`Error processing CNPJ ${tracked.cnpj}: ${error.message}`);
       throw error;
     } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+      signal?.removeEventListener('abort', abortHandler);
       if (browser) {
-        await browser.close();
+        await browser.close().catch(() => undefined);
       }
     }
   }
